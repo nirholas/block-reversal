@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BlockReversal: Charges the swap that unwinds a block's own price move, which is the only leg of a sandwich that can be identified without knowing who anybody is</title>
-<meta name="description" content="Charges the swap that unwinds a block's own price move, which is the only leg of a sandwich that can be identified without knowing who anybody is.">
+<title>BlockReversal: Uniswap v4 hook that charges the swap closing a sandwich, no identity needed</title>
+<meta name="description" content="BlockReversal is an unaudited Uniswap v4 hook that raises the LP fee on the swap that unwinds a block's own price move, the closing leg of a sandwich, without tracking who is trading.">
 <link rel="canonical" href="https://block-reversal.pages.dev/">
 <meta name="robots" content="index, follow, max-image-preview:large">
 <meta name="theme-color" content="#07080b">
@@ -12,20 +12,20 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="BlockReversal">
 <meta property="og:title" content="BlockReversal">
-<meta property="og:description" content="Charges the swap that unwinds a block's own price move, which is the only leg of a sandwich that can be identified without knowing who anybody is.">
+<meta property="og:description" content="BlockReversal is an unaudited Uniswap v4 hook that raises the LP fee on the swap that unwinds a block's own price move, the closing leg of a sandwich, without tracking who is trading.">
 <meta property="og:url" content="https://block-reversal.pages.dev/">
 <meta property="og:image" content="https://block-reversal.pages.dev/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="BlockReversal">
-<meta name="twitter:description" content="Charges the swap that unwinds a block's own price move, which is the only leg of a sandwich that can be identified without knowing who anybody is.">
+<meta name="twitter:description" content="BlockReversal is an unaudited Uniswap v4 hook that raises the LP fee on the swap that unwinds a block's own price move, the closing leg of a sandwich, without tracking who is trading.">
 <meta name="twitter:image" content="https://block-reversal.pages.dev/og.png">
 
 <link rel="stylesheet" href="/assets/site.css">
 <link rel="alternate" type="text/plain" title="For language models" href="/llms.txt">
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"BlockReversal","description":"Charges the swap that unwinds a block's own price move, which is the only leg of a sandwich that can be identified without knowing who anybody is.","url":"https://block-reversal.pages.dev","codeRepository":"https://github.com/nirholas/block-reversal","programmingLanguage":"Solidity","runtimePlatform":"Ethereum Virtual Machine","license":"https://www.apache.org/licenses/LICENSE-2.0","keywords":"mev, anti-sandwich, dynamic-fee, oracle-free, no-admin","isPartOf":{"@type":"WebSite","name":"HookForge","url":"https://hookforge.pages.dev"}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"BlockReversal","description":"BlockReversal is an unaudited Uniswap v4 hook that raises the LP fee on the swap that unwinds a block's own price move, the closing leg of a sandwich, without tracking who is trading.","url":"https://block-reversal.pages.dev","codeRepository":"https://github.com/nirholas/block-reversal","programmingLanguage":"Solidity","runtimePlatform":"Ethereum Virtual Machine","license":"https://www.apache.org/licenses/LICENSE-2.0","keywords":"mev, anti-sandwich, dynamic-fee, oracle-free, no-admin","isPartOf":{"@type":"WebSite","name":"HookForge","url":"https://hookforge.pages.dev"}}</script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -82,45 +82,53 @@
     <div class="callout callout--prior"><h3>Prior art</h3><p>Sandwich-resistant AMM designs reorder or batch within a block. Encrypted mempools (Shutter, SUAVE) hide the order. Auction-based capture (am-AMM, MEV-Share, Diamond) sells or reclaims the backrun.</p>
       <p>Volatility-indexed dynamic fees raise the fee for everybody when the pool is moving. Pricing an individual swap by how much of the current block's own price move it is unwinding, so the closing leg pays and the victim does not, with no identity and no auction, is the contribution here.</p></div>
     <div class="callout callout--warn"><h3>Where it does not help</h3><p>An honest trader who trades against the block's direction pays the surcharge too. That is deliberate and it is the real cost: the mechanism cannot distinguish a sandwich close from an ordinary trade in the same direction, because at the level it observes them they are the same event. It also does nothing about a sandwich split across two blocks, which is a different and much riskier attack for the attacker to run.</p>
-      <p>And a pool with a large `thresholdTicks` is protected only against sandwiches big enough to cross it, while a small one charges ordinary two-way flow more often; that trade is the pool's to make.</p></div>
+      <p>And a pool with a large <code>thresholdTicks</code> is protected only against sandwiches big enough to cross it, while a small one charges ordinary two-way flow more often; that trade is the pool's to make.</p></div>
 
     <h2 id="using">Using it</h2>
     <p>
       Uniswap v4 removed <code>hookData</code> from <code>initialize</code>, so per-pool parameters arrive out of band.
       Fix them for a pool key whose pool does not exist yet, then initialize. Nobody can change them afterwards,
-      including you.
+      including you. The pool's <code>fee</code> must be <code>LPFeeLibrary.DYNAMIC_FEE_FLAG</code>, otherwise
+      the hook rejects the pool with <code>NotDynamicFee</code>.
     </p>
     <pre><code>hook.configure(
     key,
     BlockReversalHook.Config({
-        baseFee: /* uint24 */ 0,
-        maxSurcharge: /* uint24 */ 0,
-        thresholdTicks: /* int24 */ 0,
-        halfPointTicks: /* int24 */ 0
+        baseFee: 500,         // 0.05% on every swap
+        maxSurcharge: 9_500,  // up to 1.00% in total on an unwinding swap
+        thresholdTicks: 20,   // ignore block moves of 20 ticks or less
+        halfPointTicks: 60    // half the cap at 60 ticks past the threshold
     })
 );
 
-poolManager.initialize(key, startingSqrtPriceX96);</code></pre>
-    <p>The pool's <code>fee</code> field must be <code>LPFeeLibrary.DYNAMIC_FEE_FLAG</code>. The hook rejects a pool initialized without it, which is the most common integration failure.</p>
+poolManager.initialize(key, startingSqrtPriceX96);
+
+hook.quoteFee(key, true);   // the fee a swap selling currency0 would pay right now</code></pre>
 
     <h3>Parameters</h3>
     <table>
-        <thead><tr><th>Parameter</th><th>Type</th><th>Units</th></tr></thead>
-        <tbody><tr><td><code>baseFee</code></td><td><code>uint24</code></td><td>hundredths of a bip (<code>3000</code> = 0.30%)</td></tr>
-          <tr><td><code>maxSurcharge</code></td><td><code>uint24</code></td><td>hundredths of a bip (<code>3000</code> = 0.30%)</td></tr>
-          <tr><td><code>thresholdTicks</code></td><td><code>int24</code></td><td>ticks</td></tr>
-          <tr><td><code>halfPointTicks</code></td><td><code>int24</code></td><td>ticks</td></tr></tbody>
-      </table>
+      <thead><tr><th>Parameter</th><th>Type</th><th>Units</th><th>Limits</th></tr></thead>
+      <tbody>
+        <tr><td><code>baseFee</code></td><td><code>uint24</code></td><td>hundredths of a bip (<code>3000</code> = 0.30%)</td><td><code>baseFee + maxSurcharge</code> at most 1,000,000, else <code>FeeTooLarge</code></td></tr>
+        <tr><td><code>maxSurcharge</code></td><td><code>uint24</code></td><td>hundredths of a bip</td><td>same sum</td></tr>
+        <tr><td><code>thresholdTicks</code></td><td><code>int24</code></td><td>ticks</td><td>above zero, else <code>InvalidThreshold</code></td></tr>
+        <tr><td><code>halfPointTicks</code></td><td><code>int24</code></td><td>ticks</td><td>above zero, else <code>InvalidThreshold</code></td></tr>
+      </tbody>
+    </table>
+    <p>
+      The surcharge is <code>maxSurcharge * beyond / (beyond + halfPointTicks)</code>, where <code>beyond</code> is the
+      block's furthest move from its opening minus <code>thresholdTicks</code>. Every swap emits
+      <code>Priced</code>, the durable record of the fee it paid.
+    </p>
 
     <h3>From TypeScript</h3>
-    <pre><code>npm i @hookforge/sdk
-
+    <pre><code>// @hookforge/sdk is not on npm yet: build it from a clone of the HookForge repository
 import {getHook, hookAddress, poolKeyFor} from "@hookforge/sdk";
 
 const hook = getHook("block-reversal");
 const key  = poolKeyFor({
   hook: hookAddress("block-reversal", 8453),   // Base
-  currencyA: USDC, currencyB: WETH,
+  currencyA: TOKEN_A, currencyB: TOKEN_B,
   tickSpacing: 60, dynamicFee: true,
 });</code></pre>
 
@@ -168,8 +176,7 @@ forge script script/Deploy.s.sol --rpc-url $RPC_URL --broadcast --verify</code><
     <div class="callout callout--warn">
       <h3>Status</h3>
       <p>
-        <strong>Unaudited.</strong> Built to an audited shape, on OpenZeppelin's audited hook bases, and tested against
-        a real <code>PoolManager</code>. No third party has reviewed it. Read "where it does not help" above before
+        <strong>Unaudited.</strong> Tested against a real <code>PoolManager</code> with 18 tests. No third party has reviewed it. Read "where it does not help" above before
         putting money behind it. Not affiliated with Uniswap Labs.
       </p>
     </div>
