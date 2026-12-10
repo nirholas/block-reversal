@@ -1,18 +1,24 @@
 # BlockReversal
 
-<!-- three.ws:badges -->
-[![GitHub stars](https://img.shields.io/github/stars/nirholas/block-reversal?style=flat&logo=github)](https://github.com/nirholas/block-reversal/stargazers) [![License](https://img.shields.io/github/license/nirholas/block-reversal?style=flat)](https://github.com/nirholas/block-reversal/blob/HEAD/LICENSE) [![Last commit](https://img.shields.io/github/last-commit/nirholas/block-reversal?style=flat)](https://github.com/nirholas/block-reversal/commits) [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat)](https://github.com/nirholas/block-reversal/pulls) [![AI agent friendly](https://img.shields.io/badge/AI%20agents-AGENTS.md%20%2B%20llms.txt-6d5dfc?style=flat)](https://github.com/nirholas/block-reversal/blob/HEAD/AGENTS.md)
-<!-- /three.ws:badges -->
-
-
-**Charges the swap that unwinds a block's own price move, which is the only leg of a sandwich that can be identified without knowing who anybody is.**
-
-A production Uniswap v4 hook. It prices every swap by overriding the pool's LP fee, so the value it captures is paid to in-range liquidity and never to the hook. No owner, no pause switch, no upgrade path.
+BlockReversal is a Uniswap v4 hook (Solidity, Foundry) that raises the LP fee on a swap when that swap pushes the pool's price back toward where the current block opened, which is the closing leg of a sandwich. It records the pool's tick at the start of each block, measures how far the price has travelled since, and charges the unwinding swap more the more of that move it undoes. It never looks at who is trading. **Unaudited.**
 
 - **Site:** https://block-reversal.pages.dev
 - **Catalogue:** https://hookforge.pages.dev
 - **Contract:** [`src/hooks/BlockReversalHook.sol`](src/hooks/BlockReversalHook.sol)
 - **Licence:** Apache-2.0
+
+## What it does
+
+| | |
+|---|---|
+| Callbacks | `afterInitialize` and `beforeSwap` (address mask `0x1080`). |
+| `afterInitialize` | Reverts with `PoolNotConfigured` if the pool has no configuration, otherwise records the starting tick as the first block's opening. |
+| `beforeSwap` | Prices the swap with an override LP fee: `baseFee` plus a surcharge that is zero unless the swap unwinds the block's move past `thresholdTicks`. Emits `Priced` for every swap. |
+| Surcharge | `maxSurcharge * beyond / (beyond + halfPointTicks)`, where `beyond` is the block's furthest move from its opening minus `thresholdTicks`. Half the cap at `halfPointTicks`, never above the cap. |
+| Who pays | Only a swap in the direction that moves the price back toward the opening. The swap that makes the move, and a swap continuing it, pay `baseFee`. |
+| Where the fee goes | It is the pool's LP fee, paid to in-range liquidity. The hook returns no swap delta and holds no funds. |
+| Pool requirement | The pool key's fee must be `LPFeeLibrary.DYNAMIC_FEE_FLAG`. |
+| Admin | No owner, no pause switch, no upgrade path. Terms are fixed per pool before it exists. |
 
 ## How it works
 
@@ -38,32 +44,41 @@ An honest trader who trades against the block's direction pays the surcharge too
 
 ## Using it
 
-Uniswap v4 removed `hookData` from `initialize`, so per-pool parameters arrive out of band. Fix them for a pool key whose pool does not exist yet, then initialize. Nobody can change them afterwards, including you.
+Uniswap v4 removed `hookData` from `initialize`, so per-pool parameters arrive out of band. Fix them for a pool key whose pool does not exist yet, then initialize. Nobody can change them afterwards, including you. Anyone may configure a key that has no pool yet, so configure and initialize in the same transaction or pick a different `tickSpacing` if someone configured it first.
 
 ```solidity
+// Deployed at a CREATE2 address whose low bits are 0x1080 (script/Deploy.s.sol mines the salt).
+BlockReversalHook hook = new BlockReversalHook{salt: salt}(poolManager);
+
+PoolKey memory key = PoolKey(currency0, currency1, LPFeeLibrary.DYNAMIC_FEE_FLAG, 60, IHooks(address(hook)));
+
 hook.configure(
     key,
     BlockReversalHook.Config({
-        baseFee: /* uint24 */ 0,
-        maxSurcharge: /* uint24 */ 0,
-        thresholdTicks: /* int24 */ 0,
-        halfPointTicks: /* int24 */ 0
+        baseFee: 500,         // 0.05% on every swap
+        maxSurcharge: 9_500,  // up to 1.00% in total on an unwinding swap
+        thresholdTicks: 20,   // ignore block moves of 20 ticks or less
+        halfPointTicks: 60    // half the cap at 60 ticks past the threshold
     })
 );
 
 poolManager.initialize(key, startingSqrtPriceX96);
+
+hook.quoteFee(key, true);   // the fee a swap selling currency0 would pay right now
 ```
 
-The pool's `fee` field must be `LPFeeLibrary.DYNAMIC_FEE_FLAG`. The hook rejects a pool initialized without it.
+The values above are the ones the test suite uses (`test/BlockReversalHook.t.sol`). Pick your own.
 
 ### Parameters
 
-| Parameter | Type | Units |
-| --- | --- | --- |
-| `baseFee` | `uint24` | hundredths of a bip (`3000` = 0.30%) |
-| `maxSurcharge` | `uint24` | hundredths of a bip (`3000` = 0.30%) |
-| `thresholdTicks` | `int24` | ticks |
-| `halfPointTicks` | `int24` | ticks |
+| Parameter | Type | Units | Limits |
+| --- | --- | --- | --- |
+| `baseFee` | `uint24` | hundredths of a bip (`3000` = 0.30%) | `baseFee + maxSurcharge` at most 1,000,000, else `FeeTooLarge` |
+| `maxSurcharge` | `uint24` | hundredths of a bip | same sum |
+| `thresholdTicks` | `int24` | ticks | above zero, else `InvalidThreshold` |
+| `halfPointTicks` | `int24` | ticks | above zero, else `InvalidThreshold` |
+
+`quoteFee(key, zeroForOne)` returns the fee a swap in that direction would be charged at this moment, using the same computation as the swap. A fee written by an override hook is never stored on the pool, so the `Priced(id, zeroForOne, movedTicks, fee)` event is the durable record of what each swap paid. Its `movedTicks` is the block's furthest excursion from the opening so far.
 
 ## What it reverts with
 
@@ -108,7 +123,7 @@ forge build
 forge test
 ```
 
-Foundry 1.7 or newer, Solidity 0.8.26, EVM version `cancun` (Uniswap v4 requires transient storage).
+Solidity 0.8.26, EVM version `cancun` (Uniswap v4 requires transient storage). Tested with Foundry 1.10.1.
 
 ## Deploy
 
@@ -124,34 +139,54 @@ Needs `PRIVATE_KEY` in the environment and a funded deployer on the target chain
 
 ## Status
 
-**Unaudited.** Built to an audited shape, on OpenZeppelin's audited hook bases, and tested against a real `PoolManager`. No third party has reviewed it. Read "where it does not help" above before putting money behind it.
+**Unaudited.** Tested against a real `PoolManager` with 18 tests (including fuzz tests that a swap continuing the block's move is never surcharged and that the fee stays between `baseFee` and `baseFee + maxSurcharge`). No third party has reviewed it. Read "where it does not help" above before putting money behind it.
 
 Not affiliated with Uniswap Labs.
 
-## Star History
+## FAQ
 
-[![Star History Chart](https://api.star-history.com/svg?repos=nirholas/block-reversal&type=Date)](https://www.star-history.com/#nirholas/block-reversal&Date)
+### What does BlockReversal do?
+
+It prices each swap by how much of the current block's price move that swap is undoing. A swap that pushes the pool's price back toward where the block opened pays `baseFee` plus a surcharge. Every other swap pays `baseFee`.
+
+### How does it recognise a sandwich?
+
+It does not identify anyone. A sandwich moves the price away from the block's opening and then back, and the leg that comes back is the one that closes the attacker's position. The hook records the pool's tick at the first swap of each block and charges the leg that returns toward it. The victim's swap and the attacker's opening leg both move the price away, so they pay `baseFee`.
+
+### How large is the surcharge?
+
+`maxSurcharge * beyond / (beyond + halfPointTicks)`, where `beyond` is the furthest the price has moved from the block's opening this block, minus `thresholdTicks`. It is zero while the move is within the threshold, half of `maxSurcharge` at `halfPointTicks` past it, and never above `maxSurcharge`. `quoteFee(key, zeroForOne)` shows the fee right now.
+
+### Does an honest trader ever pay the surcharge?
+
+Yes. A trader who trades against the block's direction pays it too, because at the level the hook observes, that swap and a sandwich close are the same event. The contract documents this as the real cost. The surcharge is an LP fee, so it goes to liquidity providers.
+
+### What does it not protect against?
+
+A sandwich split across two blocks (the state resets each block, and a test pins this). A pool with a large `thresholdTicks` is protected only against sandwiches big enough to cross it, while a small one charges ordinary two-way flow more often. It is not an audited product: see the status section.
+
+### Who gets the fee, and does the hook hold funds?
+
+The fee is the pool's LP fee, paid to in-range liquidity. The hook returns a zero swap delta and keeps no balance, so there is nothing in it to withdraw and no admin to withdraw it.
+
+### How do I set it up on a pool?
+
+Deploy the hook (the constructor takes only the `PoolManager`), call `configure(key, Config)` for a key whose pool does not exist yet, then `poolManager.initialize`. The key's fee must be `LPFeeLibrary.DYNAMIC_FEE_FLAG`, otherwise the hook rejects the pool with `NotDynamicFee`. Initializing a pool that was never configured is rejected with `PoolNotConfigured`.
+
+### Can the terms be changed after the pool exists?
+
+No. `configure` reverts with `PoolAlreadyInitialized` once the pool exists, and there is no owner.
+
+### Is it audited?
+
+No. Nobody outside this repository has reviewed it. Read the contract and `test/BlockReversalHook.t.sol` before putting money behind it.
 
 <!-- three.ws:growth -->
-## Support the project
-
-If block-reversal saves you time, **[star it on GitHub](https://github.com/nirholas/block-reversal)**. Stars are how other developers and AI agents find the repositories worth trusting, and they cost you one click.
-
-Know someone who would use it? [Post on X](https://twitter.com/intent/tweet?text=block-reversal%3A%20Charges%20the%20swap%20that%20unwinds%20a%20block's%20own%20price%20move%2C%20which%20is%20the%20only%20leg%20of%20a%20sandwich%20that&url=https%3A%2F%2Fgithub.com%2Fnirholas%2Fblock-reversal) · [Share on Bluesky](https://bsky.app/intent/compose?text=block-reversal%3A%20Charges%20the%20swap%20that%20unwinds%20a%20block's%20own%20price%20move%2C%20which%20is%20the%20only%20leg%20of%20a%20sandwich%20that%20https%3A%2F%2Fgithub.com%2Fnirholas%2Fblock-reversal) · [Share on LinkedIn](https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fgithub.com%2Fnirholas%2Fblock-reversal) · [Submit to Hacker News](https://news.ycombinator.com/submitlink?u=https%3A%2F%2Fgithub.com%2Fnirholas%2Fblock-reversal&t=block-reversal%3A%20Charges%20the%20swap%20that%20unwinds%20a%20block's%20own%20price%20move%2C%20which%20is%20the%20only%20leg%20of%20a%20sandwich%20that) · [Share on Reddit](https://www.reddit.com/submit?url=https%3A%2F%2Fgithub.com%2Fnirholas%2Fblock-reversal&title=block-reversal%3A%20Charges%20the%20swap%20that%20unwinds%20a%20block's%20own%20price%20move%2C%20which%20is%20the%20only%20leg%20of%20a%20sandwich%20that)
-
-## Built for AI agents too
-
-Coding agents and LLM tooling can read this repo directly: [AGENTS.md](./AGENTS.md), [llms.txt](./llms.txt), [llms-full.txt](./llms-full.txt). Point an agent at `https://github.com/nirholas/block-reversal` and it has the context it needs.
-
 ## More from the same author
 
 - [All repositories by nirholas](https://github.com/nirholas/nirholas#readme): the full catalog, grouped by topic
 - [three.ws](https://three.ws): the platform for 3D AI agents with Solana wallets, a skill marketplace and x402 payments
 - Questions or ideas: [open an issue](https://github.com/nirholas/block-reversal/issues) or [start a discussion](https://github.com/nirholas/block-reversal/discussions)
-
-## Contributors
-
-[![Contributors](https://contrib.rocks/image?repo=nirholas/block-reversal)](https://github.com/nirholas/block-reversal/graphs/contributors)
 
 <!-- /three.ws:growth -->
 

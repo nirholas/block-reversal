@@ -2,7 +2,7 @@
   "name": "block-reversal",
   "version": "1.0.0",
   "private": true,
-  "description": "Charges the swap that unwinds a block's own price move, which is the only leg of a sandwich that can be identified without knowing who anybody is.",
+  "description": "A Uniswap v4 hook (Solidity, Foundry) that charges the swap which unwinds a block's own price move, the closing leg of a sandwich, by raising the pool's LP fee for it. No oracle, keeper or address tracking. Unaudited.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -16,11 +16,11 @@
     "defi",
     "amm",
     "solidity",
+    "foundry",
     "mev",
     "anti-sandwich",
     "dynamic-fee",
-    "oracle-free",
-    "no-admin"
+    "oracle-free"
   ],
   "scripts": {
     "build": "node web/build.mjs",

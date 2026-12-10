@@ -15,11 +15,16 @@ PoolKey memory key = PoolKey({
     hooks: IHooks(address(hook))
 });
 
-hook.configure(key, BlockReversalHook.Config({ /* see the README */ }));
+hook.configure(
+    key,
+    BlockReversalHook.Config({baseFee: 500, maxSurcharge: 9_500, thresholdTicks: 20, halfPointTicks: 60})
+);
 poolManager.initialize(key, startingSqrtPriceX96);
 ```
 
 ## From TypeScript
+
+`@hookforge/sdk` is not published to npm. Build it from a clone of [HookForge](https://github.com/nirholas/hookforge) (`npm run build -w @hookforge/registry -w @hookforge/sdk`).
 
 ```ts
 import {getHook, hookAddress, poolKeyFor, poolId} from "@hookforge/sdk";
@@ -28,8 +33,8 @@ const hook = getHook("block-reversal");
 const address = hookAddress("block-reversal", 8453);              // Base
 const key = poolKeyFor({
   hook: address,
-  currencyA: USDC,
-  currencyB: WETH,
+  currencyA: TOKEN_A,
+  currencyB: TOKEN_B,
   tickSpacing: 60,
   dynamicFee: true,
 });
@@ -54,7 +59,9 @@ permissionsOf(address);
 
 ## Things that will bite you
 
-- **The pool must be initialized with the dynamic-fee flag.** The hook reverts at `afterInitialize` otherwise. This is the single most common integration failure.
+- **Read fees from `Priced` or `quoteFee`.** An override fee is never written to the pool, so `slot0` does not show what a swap paid.
+- **Honest counter-direction trades pay too.** Any swap that moves the price back toward the block's opening past `thresholdTicks` is surcharged, sandwich or not.
+- **The pool must be initialized with the dynamic-fee flag.** The hook rejects the pool with `NotDynamicFee` otherwise.
 - **Configure before you initialize.** The parameters are fixed for the pool's lifetime, and a pool the hook was never configured for cannot be created at all.
 - **Anyone can configure a key that has no pool yet.** If someone front-runs your configuration with terms you did not want, pick a different `tickSpacing` and configure that instead. It is a different pool id and it costs them their gas.
 - **Deterministic addresses are not deployments.** An address published before a deploy is where the hook *will* be. There is no code at it until the deploy runs.
